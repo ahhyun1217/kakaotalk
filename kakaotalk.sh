@@ -1,7 +1,7 @@
 #!/bin/bash
 # KakaoTalk 실행 스크립트 (한글 입력 + 한국어 로케일 설정)
 
-export WINEPREFIX=/home/amber/.wine
+export WINEPREFIX=/home/amber/projects/kakaotalk/.wine
 export LANG=ko_KR.utf8
 export LC_ALL=ko_KR.utf8
 
@@ -27,7 +27,7 @@ export GIO_LAUNCHED_DESKTOP_FILE_PID=$$
 
 # KakaoTalk 실행
 echo "KakaoTalk 실행 중..."
-/opt/wine-stable/bin/wine "/home/amber/.wine/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe" 2>/dev/null &
+/opt/wine-stable/bin/wine "/home/amber/projects/kakaotalk/.wine/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe" 2>/dev/null &
 
 # 최대화 감시 데몬: 창이 최대화되면 즉시 원래 크기로 복원
 # windowsize 대신 GNOME WM shortcut(Super+Down)으로 최대화만 해제 → 렌더링 안전
