@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """KakaoTalk 트레이 아이콘 (GNOME AppIndicator)
 
-트레이 아이콘이 없는 환경에서 AppIndicator(=SNI)로 아이콘을 대신 등록한다.
+AppIndicator(=SNI)로 우클릭 메뉴(열기/종료)가 있는 트레이 아이콘을 등록한다.
 
-주의: Ubuntu의 ubuntu-appindicators 확장은 SNI뿐 아니라 **레거시 XEmbed 아이콘도**
-상단바에 렌더링한다. 이 환경에서는 Wine explorer.exe가 카카오톡 자체 트레이 아이콘을
-XEmbed 창으로 띄우고 있어서(_XEMBED_INFO 속성을 가진 16x16 창), 이 데몬까지 켜면
-아이콘이 2개가 된다. 그래서 런처의 기본값은 KAKAO_TRAY=off 이다.
+카카오톡 자체 트레이 아이콘은 Wine explorer.exe가 XEmbed 창으로 띄우고
+ubuntu-appindicators 확장이 상단바에 그린다. 왼쪽 클릭은 되지만 우클릭 메뉴는
+뜨지 않는다(우클릭이 카카오톡까지 전달되는데도 메뉴 창을 만들지 않는다).
+그래서 런처 기본값(KAKAO_TRAY=on)은 자체 아이콘을 Wine 설정
+(NoTrayItemsDisplay)으로 숨기고 이 데몬을 KAKAO_TRAY=always 로 띄운다.
 
-KAKAO_TRAY=auto 로 켜면 3초마다 카카오톡 자체 아이콘의 존재를 확인해서
+KAKAO_TRAY=auto 면 3초마다 카카오톡 자체 아이콘의 존재를 확인해서
   - SNI 아이템 또는 XEmbed 아이콘이 있으면 → 자기 아이콘 숨김(PASSIVE)
   - 없으면 → 자기 아이콘 표시(ACTIVE)
 로 자동 전환하므로 아이콘은 항상 1개만 보인다.
@@ -42,6 +43,10 @@ SUPERVISOR_PID = int(os.environ.get("KAKAO_SUPERVISOR_PID") or 0)
 WINEPREFIX = os.environ.get("WINEPREFIX", "")
 # auto: Wine이 자기 아이콘을 띄우면 숨김 / always: 항상 표시
 TRAY_MODE = (os.environ.get("KAKAO_TRAY") or "auto").lower()
+# 숨겨진 창을 복원할 때 KakaoTalk.exe를 한 번 더 실행하는 데 쓴다
+WINE_BIN = os.environ.get("WINE_BIN") or "wine"
+KAKAO_EXE = os.environ.get("KAKAO_EXE") or os.path.join(
+    WINEPREFIX, "drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe")
 
 _lock_fh = None  # 프로세스가 사는 동안 열어둬야 잠금이 유지된다
 
@@ -224,22 +229,46 @@ def get_kakao_pids():
     return pids
 
 
-def find_window():
-    for args in (['xdotool', 'search', '--name', '^카카오톡$'],
-                 ['xdotool', 'search', '--class', 'kakaotalk']):
-        r = run(args)
-        if r is not None and r.stdout.split():
-            return r.stdout.split()[-1]
+_relaunch = None  # 창 복원용으로 띄운 두 번째 KakaoTalk.exe
+
+
+def relaunch_running():
+    """복원용 KakaoTalk.exe가 아직 실행 중인지. 끝났으면 회수(좀비 방지)."""
+    return _relaunch is not None and _relaunch.poll() is None
+
+
+def find_shown_window():
+    """트레이로 숨겨지지 않은(WM_STATE Normal/Iconic) 메인 창."""
+    r = run(['xdotool', 'search', '--name', '^(카카오톡|KakaoTalk)$'])
+    if r is None:
+        return None
+    for wid in r.stdout.split():
+        p = run(['xprop', '-id', wid, 'WM_STATE'])
+        if p is not None and ('window state: Normal' in p.stdout or
+                              'window state: Iconic' in p.stdout):
+            return wid
     return None
 
 
 def show_window(_source=None):
-    """카카오톡 메인 창을 앞으로 가져온다(트레이로 최소화된 경우 복원 포함)."""
-    wid = find_window()
-    if not wid:
+    """카카오톡 메인 창을 앞으로 가져온다(트레이로 숨겨진 경우 복원 포함).
+
+    트레이로 숨긴 창은 xdotool windowmap으로 띄우면 안 된다. Wine은 Win32 쪽에서
+    숨김인 창의 상태 변화를 무시하고 다시 숨긴다. 대신 KakaoTalk.exe를 한 번 더
+    실행하면 기존 인스턴스가 창을 띄우고 새 프로세스는 스스로 종료한다(약 6초).
+    """
+    global _relaunch
+    wid = find_shown_window()
+    if wid:
+        run(['xdotool', 'windowactivate', wid])
         return
-    run(['xdotool', 'windowmap', wid])
-    run(['xdotool', 'windowactivate', '--sync', wid])
+    if relaunch_running() or not get_kakao_pids():
+        return  # 이미 복원 중이거나, 띄울 카카오톡이 없음(중복 실행 방지)
+    try:
+        _relaunch = subprocess.Popen([WINE_BIN, KAKAO_EXE],
+                                     stdin=subprocess.DEVNULL)
+    except OSError:
+        _relaunch = None
 
 
 def quit_all(_source=None):
@@ -270,6 +299,7 @@ def tick(indicator):
     if not alive:
         Gtk.main_quit()
         return False
+    relaunch_running()
     sync_visibility(indicator)
     return True
 

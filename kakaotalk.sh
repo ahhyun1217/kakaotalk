@@ -10,7 +10,7 @@
 #   - 카카오톡 종료 시 트레이/감시 데몬을 확실히 정리 (좀비 데몬 방지)
 #
 # 경로는 스크립트 위치 기준으로 자동 계산되며, 아래 환경변수로 덮어쓸 수 있다:
-#   WINEPREFIX WINE_BIN KAKAO_EXE KAKAO_LOG TRAY_SCRIPT KAKAO_LOCK
+#   WINEPREFIX WINE_BIN WINESERVER_BIN KAKAO_EXE KAKAO_LOG TRAY_SCRIPT KAKAO_LOCK
 #   KAKAO_LOG_MAX_BYTES KAKAO_EARLY_CRASH_SEC KAKAO_MAX_ATTEMPTS
 
 set -u
@@ -20,6 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ---- 설정 ----
 export WINEPREFIX="${WINEPREFIX:-$SCRIPT_DIR/.wine}"
 WINE_BIN="${WINE_BIN:-/opt/wine-stable/bin/wine}"
+WINESERVER_BIN="${WINESERVER_BIN:-$(dirname "$WINE_BIN")/wineserver}"
 KAKAO_EXE="${KAKAO_EXE:-$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe}"
 KAKAO_LOG="${KAKAO_LOG:-$SCRIPT_DIR/kakaotalk-wine.log}"
 TRAY_SCRIPT="${TRAY_SCRIPT:-$SCRIPT_DIR/kakaotalk-tray.py}"
@@ -27,14 +28,19 @@ LOCK_FILE="${KAKAO_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/kakaotalk-launcher.lock}"
 LOG_MAX_BYTES="${KAKAO_LOG_MAX_BYTES:-5242880}"    # 5MB 넘으면 .log.1 로 회전
 EARLY_CRASH_SEC="${KAKAO_EARLY_CRASH_SEC:-20}"     # 이 시간 안에 죽으면 기동 실패로 간주
 MAX_ATTEMPTS="${KAKAO_MAX_ATTEMPTS:-3}"            # 기동 실패 시 최대 시도 횟수
-# 트레이 아이콘 데몬:
-#   off(기본)  — 실행 안 함. 이 환경에서는 Wine explorer.exe가 카카오톡 자체
-#                트레이 아이콘을 XEmbed로 띄우고 ubuntu-appindicators 확장이
-#                이를 상단바에 렌더링한다. 데몬까지 켜면 아이콘이 2개가 된다.
-#   auto       — 데몬을 켜되, 카카오톡 자체 아이콘(SNI 또는 XEmbed)이 보이면
-#                데몬 아이콘을 자동으로 숨긴다.
-#   always     — 항상 데몬 아이콘을 표시한다.
-KAKAO_TRAY="${KAKAO_TRAY:-off}"
+# 상단바 트레이 아이콘:
+#   on(기본)   — 보조 트레이 데몬(AppIndicator) 아이콘 1개만 쓴다. 우클릭 메뉴가
+#                동작한다. 카카오톡 자체 아이콘은 Wine 설정(NoTrayItemsDisplay)으로
+#                숨겨 아이콘이 2개가 되지 않게 한다.
+#   off        — 데몬 없이 카카오톡 자체 아이콘만 쓴다. 이 아이콘은 Wine
+#                explorer.exe가 XEmbed로 띄우고 ubuntu-appindicators 확장이
+#                상단바에 그리는데, 왼쪽 클릭(창 열기)은 되지만 우클릭 메뉴는
+#                뜨지 않는다. 우클릭이 카카오톡까지 전달되는데도 카카오톡이
+#                Wine에서 메뉴를 띄우지 않는다(메뉴 창 생성 자체가 없음).
+#   auto       — 자체 아이콘을 두고 데몬도 켜되, 자체 아이콘이 보이면 데몬
+#                아이콘을 숨긴다.
+#   always     — 자체 아이콘과 데몬 아이콘을 모두 표시한다.
+KAKAO_TRAY="${KAKAO_TRAY:-on}"
 # 창 감시 데몬(최대화 방지 + 채팅창 크기 조정):
 #   off(기본) — 런처가 창을 전혀 건드리지 않는다. 카카오톡 창이 검게 멈추는
 #               현상이 반복돼, 창 기하를 조작하는 이 기능을 기본에서 뺐다.
@@ -90,14 +96,68 @@ kakao_running() {
     [ -n "$(kakao_pids)" ]
 }
 
-# 메인 창을 앞으로 가져온다(트레이로 숨겨진 경우 복원 포함)
+# 메인 창을 앞으로 가져온다(트레이로 숨겨진 경우 복원 포함).
+# 트레이로 숨긴 창(WM_STATE Withdrawn)은 xdotool windowmap으로 띄우면 안 된다.
+# Wine은 Win32 쪽에서 숨김인 창의 상태 변화를 무시하고 다시 숨김으로 되돌린다
+# (winex11 window_update_client_state). 대신 KakaoTalk.exe를 한 번 더 실행하면
+# 새 프로세스가 기존 인스턴스의 창을 띄우고 스스로 종료한다(약 6초).
 activate_window() {
     local wid
-    wid=$(xdotool search --name '^카카오톡$' 2>/dev/null | tail -1)
-    [ -n "$wid" ] || wid=$(xdotool search --class 'kakaotalk' 2>/dev/null | tail -1)
-    [ -n "$wid" ] || return 1
-    xdotool windowmap "$wid" 2>/dev/null
-    xdotool windowactivate --sync "$wid" 2>/dev/null
+    for wid in $(xdotool search --name '^(카카오톡|KakaoTalk)$' 2>/dev/null); do
+        case "$(xprop -id "$wid" WM_STATE 2>/dev/null)" in
+            *"window state: Normal"*|*"window state: Iconic"*)
+                xdotool windowactivate "$wid" 2>/dev/null
+                return 0 ;;
+        esac
+    done
+    kakao_running || return 1
+    "$WINE_BIN" "$KAKAO_EXE" >>"$KAKAO_LOG" 2>&1 9>&-
+}
+
+# prefix에 저장된 NoTrayItemsDisplay 값(1이면 카카오톡 자체 트레이 아이콘 숨김).
+# wine reg query는 느리므로 user.reg를 직접 읽는다.
+native_tray_hidden() {
+    KEY='[Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer]' awk '
+        /^\[/ { insec = (index($0, ENVIRON["KEY"]) == 1) }
+        insec && /^"NoTrayItemsDisplay"=dword:/ { v = substr($0, index($0, ":") + 1) }
+        END { print (v != "" && v != "00000000") ? 1 : 0 }
+    ' "$WINEPREFIX/user.reg" 2>/dev/null
+}
+
+# 카카오톡 자체 트레이 아이콘 숨김(1)/표시(0). 값이 이미 같으면 아무것도 안 한다.
+# explorer.exe는 시작할 때만 이 값을 읽으므로, reg.exe가 띄운 wineserver와
+# explorer가 완전히 내려간 뒤에 카카오톡을 띄워야 새 값이 적용된다.
+set_native_tray_hidden() {
+    [ "$(native_tray_hidden)" = "$1" ] && return 0
+    say "카카오톡 자체 트레이 아이콘 설정 변경 중 (NoTrayItemsDisplay=$1)..."
+    "$WINE_BIN" reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' \
+        /v NoTrayItemsDisplay /t REG_DWORD /d "$1" /f >>"$KAKAO_LOG" 2>&1 9>&-
+    timeout 20 "$WINESERVER_BIN" -w 9>&- 2>/dev/null
+}
+
+# 이 prefix의 Wine 데스크톱 프로세스(explorer.exe /desktop)가 지금과 다른
+# 화면 세션에 붙어 있으면 0을 반환한다.
+# GNOME Shell이 크래시해 Xwayland가 재시작되면(XAUTHORITY 파일명이 바뀜) 예전
+# wineserver/explorer가 옛 세션에 묶인 채 살아남는다. 그 위에서 카카오톡을 띄우면
+# explorer가 2개 겹치고 클립보드(붙여넣기)·창 닫기가 제대로 동작하지 않았다.
+stale_wine_session() {
+    local p env auth disp
+    [ -n "$XAUTHORITY$DISPLAY" ] || return 1
+    for p in $(pgrep -u "$(id -u)" -f 'explorer\.exe /desktop'); do
+        env=$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null) || continue
+        grep -qxF "WINEPREFIX=$WINEPREFIX" <<<"$env" || continue
+        auth=$(sed -n 's/^XAUTHORITY=//p' <<<"$env")
+        disp=$(sed -n 's/^DISPLAY=//p' <<<"$env")
+        if [ "$auth" != "$XAUTHORITY" ] || [ "$disp" != "$DISPLAY" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+tray_daemon_usable() {
+    [ -f "$TRAY_SCRIPT" ] && command -v python3 >/dev/null 2>&1 &&
+        python3 -c "import gi; gi.require_version('Gtk', '3.0'); gi.require_version('AyatanaAppIndicator3', '0.1')" 2>/dev/null
 }
 
 # ---- 창 감시 데몬 (최대화 방지 + 채팅창 크기 조정 통합) ----
@@ -205,8 +265,19 @@ fi
 # 런처만 죽고 카카오톡은 살아 있는 경우도 중복 실행으로 처리
 if kakao_running; then
     say "KakaoTalk이 이미 실행 중입니다. 기존 창을 활성화합니다."
+    if stale_wine_session; then
+        log "경고: 카카오톡이 이전 화면 세션의 Wine 위에서 실행 중입니다(붙여넣기/창 닫기 오동작 가능). 카카오톡을 종료한 뒤 다시 실행하세요."
+    fi
     activate_window
     exit 0
+fi
+
+# ---- 이전 화면 세션에 묶인 Wine 정리 ----
+# 카카오톡은 안 떠 있으므로 wineserver를 내려도 잃을 것이 없다.
+if stale_wine_session; then
+    log "이전 화면 세션의 Wine 프로세스가 남아 있어 wineserver를 재시작합니다."
+    timeout 10 "$WINESERVER_BIN" -k 9>&- 2>/dev/null
+    timeout 20 "$WINESERVER_BIN" -w 9>&- 2>/dev/null
 fi
 
 # ---- IBus ----
@@ -228,6 +299,28 @@ fi
 DESKTOP_FILE="${KAKAO_DESKTOP_FILE:-$HOME/.local/share/applications/kakaotalk.desktop}"
 [ -f "$DESKTOP_FILE" ] && export GIO_LAUNCHED_DESKTOP_FILE="$DESKTOP_FILE"
 export GIO_LAUNCHED_DESKTOP_FILE_PID=$$
+
+# ---- 트레이 아이콘 방식 결정 ----
+# TRAY_DAEMON_MODE: 데몬에 넘길 모드(비어 있으면 데몬 미실행)
+TRAY_DAEMON_MODE=""
+case "$KAKAO_TRAY" in
+    on)
+        if tray_daemon_usable; then
+            TRAY_DAEMON_MODE=always
+        else
+            # 데몬을 못 띄우는데 자체 아이콘까지 숨기면 트레이 아이콘이 아예 사라진다
+            log "보조 트레이를 쓸 수 없어(python3-gi, gir1.2-ayatanaappindicator3-0.1 필요) 카카오톡 자체 아이콘을 씁니다."
+        fi
+        ;;
+    auto|always)
+        TRAY_DAEMON_MODE="$KAKAO_TRAY"
+        ;;
+esac
+if [ "$KAKAO_TRAY" = on ] && [ -n "$TRAY_DAEMON_MODE" ]; then
+    set_native_tray_hidden 1
+else
+    set_native_tray_hidden 0
+fi
 
 WINE_VERSION=$("$WINE_BIN" --version 2>/dev/null)
 
@@ -251,9 +344,10 @@ say "KakaoTalk 실행 중..."
     }
     trap cleanup EXIT INT TERM
 
-    # 트레이 아이콘 데몬 (AppIndicator). 기본값 off — 위 KAKAO_TRAY 설명 참고.
-    if [ "$KAKAO_TRAY" != "off" ] && [ -f "$TRAY_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
-        KAKAO_SUPERVISOR_PID="$SUP_PID" KAKAO_TRAY="$KAKAO_TRAY" \
+    # 트레이 아이콘 데몬 (AppIndicator). 위 KAKAO_TRAY 설명 참고.
+    if [ -n "$TRAY_DAEMON_MODE" ] && [ -f "$TRAY_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
+        KAKAO_SUPERVISOR_PID="$SUP_PID" KAKAO_TRAY="$TRAY_DAEMON_MODE" \
+            WINE_BIN="$WINE_BIN" KAKAO_EXE="$KAKAO_EXE" \
             python3 "$TRAY_SCRIPT" >>"$KAKAO_LOG" 2>&1 9>&- &
         helpers+=("$!")
     fi
