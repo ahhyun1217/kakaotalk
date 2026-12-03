@@ -177,5 +177,5 @@ grep -E "실행 시작|메인창|종료|err:" kakaotalk-wine.log | tail -20
 | 파일 | 설명 |
 |---|---|
 | `kakaotalk.sh` | 메인 런처 스크립트 (실행 감독 + 창 관리 데몬) |
-| `kakaotalk-tray.py` | 보조 트레이 데몬 (기본 미실행, `KAKAO_TRAY=auto`로 활성화) |
+| `kakaotalk-tray.py` | 보조 트레이 데몬 (기본 실행, `KAKAO_TRAY=off`로 끔) |
 | `kakaotalk-wine.log` | Wine 실행 로그 (자동 생성, git 제외) |
